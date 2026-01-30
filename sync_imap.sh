@@ -40,10 +40,14 @@ fi
 
 echo "Using OLD_SERVER=$OLD_SERVER  NEW_SERVER=$NEW_SERVER"
 
-# Process accounts starting from second line
-tail -n +2 "$ACCOUNTS_FILE" | while IFS=$'\t' read -r email pass || [[ -n "$email" ]]; do
-  [[ -z "$email" || "${email:0:1}" == "#" ]] && continue
+# Parallelism: allow up to P concurrent syncs (default: 1)
+P="${P:-1}"
+if ! [[ "$P" =~ ^[0-9]+$ ]] || [ "$P" -lt 1 ]; then
+  P=1
+fi
 
+run_sync() {
+  local email="$1" pass="$2"
   echo "============================"
   echo "Syncing: $email"
   echo "From: $OLD_SERVER  -> To: $NEW_SERVER"
@@ -51,9 +55,33 @@ tail -n +2 "$ACCOUNTS_FILE" | while IFS=$'\t' read -r email pass || [[ -n "$emai
   docker run --rm $PLATFORM_FLAG "$DOCKER_IMAGE" imapsync \
     --host1 "$OLD_SERVER" --user1 "$email" --password1 "$pass" --port1 993 --ssl1 \
     --host2 "$NEW_SERVER" --user2 "$email" --password2 "$pass" --port2 993 --ssl2 \
-    --no-modulesversion || echo "imapsync failed for $email"
+    --no-modulesversion
+  local rc=$?
+  if [ $rc -ne 0 ]; then
+    echo "imapsync failed for $email"
+  else
+    echo "Finished: $email"
+  fi
+}
 
-  echo "Finished: $email"
+# Process accounts starting from second line, launching background jobs up to P
+declare -a pids=()
+while IFS=$'\t' read -r email pass || [[ -n "$email" ]]; do
+  [[ -z "$email" || "${email:0:1}" == "#" ]] && continue
+
+  run_sync "$email" "$pass" &
+  pids+=("$!")
+
+  # If we've reached P concurrent jobs, wait for the first to finish
+  while [ "${#pids[@]}" -ge "$P" ]; do
+    wait "${pids[0]}"
+    pids=("${pids[@]:1}")
+  done
+done < <(tail -n +2 "$ACCOUNTS_FILE")
+
+# Wait for remaining background jobs
+for pid in "${pids[@]}"; do
+  wait "$pid"
 done
 
 echo "All done."
